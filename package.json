@@ -1,0 +1,14 @@
+{
+  "name": "status-chips-card",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A status bar for Home Assistant dashboards: chips that appear only while they matter",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/test-card.mjs && node tests/test-found.mjs && node tests/test-weather.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0"
+  }
+}
