@@ -101,5 +101,18 @@ window.statusChips.push({type: 'late', chips() { throw new Error('x'); }}); awai
 // config errors
 const bad = chips => throws(() => document.createElement('status-chips-card').setConfig({chips}));
 ok(/list/.test(bad('x')) && /unknown type "nope"/.test(bad(['nope'])) && /chip 2 \(person\) needs "entity"/.test(bad(['updates', 'person'])) && /section/.test(bad([{type: 'updates', section: 'x'}]))
-  && /condition "sun"/.test(bad([{entity: 'a.b', visibility: [{condition: 'sun'}]}])) && /must be a list/.test(bad([{type: 'group', entities: 'a.b'}])), 'config errors name the chip', bad(['nope']));
+  && /condition "sun"/.test(bad([{entity: 'a.b', visibility: ['sun']}])) && /must be a list/.test(bad([{type: 'group', entities: 'a.b'}])), 'config errors name the chip', bad(['nope']));
+
+// conditions this card does not know itself (template, sun, or with `entity_id`): a hidden conditional card of Home Assistant judges them
+const asked = [];
+customElements.define('hui-conditional-card', class extends HTMLElement {});
+window.loadCardHelpers = async () => ({createCardElement: cfg => { const e = document.createElement('hui-conditional-card'); e.cfg = cfg; e.show = on => { e.hidden = !on; e.dispatchEvent(new CustomEvent('card-visibility-changed', {bubbles: true})); }; asked.push(e); return e; }});
+const template = {condition: 'template', value_template: '{{ true }}'};
+h = hassOf({'sensor.a': ['1', {friendly_name: 'A'}], 'sensor.b': ['1', {friendly_name: 'B'}]});
+c = card({chips: [{entity: 'sensor.a', visibility: [template]}, {entity: 'sensor.b', visibility: [template, {condition: 'state', entity: 'sensor.a', state: '1'}]}]}, h); await sleep();
+eq([asked.length, asked[0]?.cfg.conditions, asked[0]?.hass === h, chips(c)], [1, [template], true, []], 'asked once for the same condition; hidden until it holds');
+asked[0].show(true); await sleep(); eq(chips(c).length, 2, 'shown when it holds');
+const h3 = c.hass = change(h, 'sensor.a', '2'); await sleep(); eq([chips(c).length, asked.length, asked[0].hass === h3], [1, 1, true], 'the other conditions still count, the hidden card follows the states');
+asked[0].show(false); await sleep(); eq(chips(c), [], 'and gone again');
+c.setConfig({chips: [{entity: 'sensor.a'}]}); c.hass = h; await sleep(); eq([chips(c).length, asked[0].isConnected], [1, false], 'a condition that is no longer used goes');
 done('test-card.mjs');
