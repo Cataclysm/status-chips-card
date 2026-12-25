@@ -523,6 +523,7 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
 [data-a] { cursor:pointer; }
 [data-a]:focus-visible { outline:2px solid var(--primary-color); outline-offset:2px; }
 .clk, .wx { flex:none; }
+@media (hover:hover) { .wx[data-a]:hover { filter:brightness(1.3); } }
 .wx { display:flex; }
 .clk, .wx .in { display:flex; flex-direction:column; justify-content:space-between; max-height:106px; }   /* as high as three rows of chips, not higher */
 .wx, .ch { box-sizing:border-box; }
