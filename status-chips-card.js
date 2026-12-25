@@ -1,9 +1,9 @@
-/*! Status Chips Card 1.0.0 | MIT License | https://github.com/Cataclysm/status-chips-card */
+/*! Status Chips Card 1.1.0 | MIT License | https://github.com/Cataclysm/status-chips-card */
 // A status bar for Home Assistant dashboards: chips that appear only while they matter, in three rows (status, today and
 // tomorrow, needs attention), optionally with the time and the current weather beside them.
 // One file, no build step, no dependencies.
 (() => {
-  const VERSION = '1.0.0', TAG = 'status-chips-card', REPO = 'https://github.com/Cataclysm/status-chips-card';
+  const VERSION = '1.1.0', TAG = 'status-chips-card', REPO = 'https://github.com/Cataclysm/status-chips-card';
 
   // ---- texts: English and German built in, every other language uses English ---------------------------------
   const TEXT = {
@@ -226,7 +226,9 @@
   const short = (c, entity, x) => { const {state, state_not, above, below, attribute} = c;
     return ((state === undefined && state_not === undefined) || CONDITIONS.state({entity, attribute, state, state_not}, x))
       && ((above === undefined && below === undefined) || CONDITIONS.numeric_state({entity, attribute, above, below}, x)); };
-  const visible = (c, x) => list(c.visibility).every(y => holds(y, x));
+  // conditions the card can't judge by itself (time, zone, template, …) go to Home Assistant's own conditional card
+  const mine = c => !!CONDITIONS[c.condition || 'state'] && c.entity_id === undefined && c.enabled === undefined && list(c.conditions).every(mine);
+  const visible = (c, x) => list(c.visibility).every(y => (mine(y) ? holds(y, x) : x.ask(y)));
 
   // ---- placeholders: {name}, {state}, {sensor.x}, {sensor.x:attribute}, {sensor.x|time} ------------------------
   function fill(text, x, vars = {}, own) {
@@ -570,7 +572,7 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
 }
 `;
   const fail = (key, vars) => { throw new Error(`${TAG}: ${tr(uiLang(), key, vars)}`); };
-  function checkConditions(L, i) { for (const c of list(L)) { if (!isMap(c) || !CONDITIONS[c.condition || 'state']) fail('cfgCond', {i, t: c?.condition ?? c}); checkConditions(c.conditions, i); } }
+  function checkConditions(L, i) { for (const c of list(L)) { if (!isMap(c)) fail('cfgCond', {i, t: c?.condition ?? c}); checkConditions(c.conditions, i); } }
   function normalize(config) {
     const c = {...config};
     if (c.chips !== undefined && !Array.isArray(c.chips)) fail('cfgChips');
@@ -590,13 +592,341 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
     return c;
   }
 
+  // ==== visual editor: the kit ================================================================================
+  // The same text in all cards of https://github.com/Cataclysm; change it in one, copy it to all.
+  // It draws an option editor from a list of parts, with Home Assistant's own elements (ha-form and its selectors, ha-expansion-panel,
+  // the card editors). A part is a field, {grid: fields}, {panel, icon, parts}, {list, …}, {object, parts}, {cards}, {badges} or {visibility}.
+  const EditorKit = (() => {
+    const isMap = v => !!v && typeof v === 'object' && !Array.isArray(v), same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const blank = v => v == null || v === '' || (Array.isArray(v) ? !v.length : isMap(v) && !Object.values(v).some(x => x !== undefined));
+    const node = (tag, props = {}, ...children) => { const e = Object.assign(document.createElement(tag), props); e.append(...children); return e; };
+    const without = (o, ...keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
+
+    // ---- fields: an option, the form fields that edit it (`form`), and the way from one to the other (`read`, `write`)
+    const field = (key, selector, o = {}) => ({key, keep: o.keep, form: () => [{name: key, selector, ...o}], read: v => ({[key]: v}), write: f => f[key]});
+    const F = {
+      field,
+      text: (key, o) => field(key, {text: {}}, o),
+      texts: (key, o) => F.list(field(key, {text: {multiple: true}}, o)),
+      icon: (key = 'icon', o) => field(key, {icon: {}}, o),
+      bool: (key, on = false, o) => field(key, {boolean: {}}, {default: on, ...o}),
+      number: (key, min, max, o = {}) => field(key, {number: {min, max, mode: 'box', step: o.step ?? 1, ...(o.unit ? {unit_of_measurement: o.unit} : {})}}, o),
+      entity: (key, filter, o = {}) => field(key, {entity: {...(filter ? {filter} : {}), ...(o.multiple ? {multiple: true, reorder: true} : {})}}, o),
+      entities: (key, filter, o) => F.list(F.entity(key, filter, {multiple: true, ...o})),
+      color: (key = 'color', o = {}) => field(key, {ui_color: {...(o.extra ? {extra_options: o.extra} : {})}}, o),
+      select: (key, options, o = {}) => field(key, {select: {mode: 'dropdown', options, ...(o.multiple ? {multiple: true} : {}), ...(o.custom ? {custom_value: true} : {})}}, o),
+      // states of the entity in the same form
+      states: (key, o) => F.list(field(key, {state: {multiple: true}}, {context: {filter_entity: 'entity', filter_attribute: 'attribute'}, ...o})),
+      // one switch for one value of an option
+      only: (key, value, label = key) => ({key, form: () => [{name: key, label, selector: {boolean: {}}}], read: v => ({[key]: v === value}), write: x => (x[key] ? value : undefined)}),
+      action: (key = 'tap_action', o = {}) => field(key, {ui_action: o.preset ? {default_action: o.preset} : {}}, o),
+      // an entity that goes under one of several keys, by its domain: {entity: 'sensor', calendar: 'calendar'}
+      source: (label, keys, o = {}) => ({key: null, form: () => [{name: 'source', label, selector: {entity: {filter: Object.values(keys).map(domain => ({domain}))}}, ...o}], read: (_, all) => ({source: Object.keys(keys).map(k => all[k]).find(Boolean)}),
+        apply: (x, all) => { const k = Object.keys(keys).find(k => x.source?.startsWith(`${keys[k]}.`)); return {...(k ? {[k]: x.source} : {}), ...without(all, ...Object.keys(keys))}; }}),
+      // the header options most cards share: `title: false` hides title and icon
+      head: (c, ...more) => ({panel: 'header', icon: 'mdi:page-layout-header', parts: [F.off(F.text('title'), 'show_title'), ...(c.title === false ? [] : [F.icon()]), ...more]}),
+      // the question before an action runs; Home Assistant's action selector has no field for it
+      confirm: (key = 'tap_action') => { const id = `${key}?`; return {key, form: v => (isMap(v) && v.action && v.action !== 'none' ? [{name: id, label: 'confirm', helper: 'h_confirm', selector: {text: {}}}] : []),
+        read: v => ({[id]: isMap(v?.confirmation) ? v.confirmation.text : undefined}), write: (x, old) => (x[id] ? {...old, confirmation: {...(isMap(old.confirmation) ? old.confirmation : {}), text: x[id]}} : without(old, 'confirmation'))}; },
+      // an option that takes one value or a list
+      list: f => ({...f, read: v => f.read(v == null ? undefined : [].concat(v)), write: (x, old) => { const v = f.write(x, old); return Array.isArray(v) && v.length === 1 && typeof old === 'string' ? v[0] : v; }}),
+      // two numbers, [low, high]; the second one follows while only one is given
+      pair: (key, labels, o = {}) => { const [a, b] = [0, 1].map(i => `${key}${i}`); return {key, form: () => [{grid: [a, b].map((name, i) => ({name, label: labels[i], selector: {number: {mode: 'box', step: 'any', ...o}}}))}],
+        read: v => ({[a]: v?.[0], [b]: v?.[1]}), write: x => (x[a] == null && x[b] == null ? undefined : [x[a] ?? x[b], x[b] ?? x[a]])}; },
+      // an option that `false` (or another value) turns off: a switch in front of it
+      off: (f, label, none = false) => { const on = `${f.key}?`; return {...f,
+        form: v => [{name: on, label, selector: {boolean: {}}}, ...(v === none ? [] : f.form(v))], read: v => ({...f.read(v === none ? undefined : v), [on]: v !== none}), write: (x, old) => (x[on] ? f.write(x, old) : {exact: none})}; },
+      // true or false, where true is "as if not set"
+      flag: (key, label) => ({key, form: () => [{name: key, label: label || key, selector: {boolean: {}}}], read: v => ({[key]: v !== false}), write: x => (x[key] ? undefined : false)}),
+      // a number or an entity: two fields, the one filled last counts
+      either: (key, number, filter) => { const id = `${key}@`; return {key,
+        form: () => [{grid: [{name: key, selector: {number: {min: 0, mode: 'box', step: 'any', ...number}}}, {name: id, label: `${key}_entity`, selector: {entity: filter ? {filter} : {}}}]}],
+        read: v => (typeof v === 'string' && isNaN(v) ? {[id]: v} : {[key]: v == null ? undefined : +v}), write: (x, old) => (x[id] && (x[key] == null || typeof old !== 'string') ? x[id] : x[key])}; },
+      // entity ids and patterns (`sensor.*_battery`, `/…/`): a picker and a list of texts
+      patterns: (key, filter, helper = 'h_patterns') => { const more = `${key}*`, id = /^[a-z_]+\.[a-z0-9_]+$/; return {key,
+        form: () => [{name: key, selector: {entity: {multiple: true, ...(filter ? {filter} : {})}}}, {name: more, label: `${key}_patterns`, helper, selector: {text: {multiple: true}}}],
+        read: v => { const L = [].concat(v ?? []).map(String); return {[key]: L.filter(x => id.test(x)), [more]: L.filter(x => !id.test(x))}; }, write: x => [...(x[key] || []), ...(x[more] || []).filter(Boolean)]}; },
+      // what no other field covers, as YAML
+      rest: (label, ...known) => ({key: null, form: () => [{name: '*', label, selector: {object: {}}}], read: (_, all) => ({'*': without(all, ...known)}),
+        apply: (x, all) => ({...Object.fromEntries(Object.entries(all).filter(([k]) => known.includes(k))), ...(isMap(x['*']) ? x['*'] : {})})}),
+    };
+    const flat = fields => fields.flatMap(f => f.grid || [f]);
+
+    // ---- views: each has an element, update(part, value, set), and passes on Home Assistant's state
+    const VIEWS = {
+      fields(ed) {
+        let fields, value, data, set;
+        const el = node('ha-form', {computeLabel: s => s.label ?? '', computeHelper: s => s.helper});
+        const labelled = s => (s.grid ? {type: 'grid', name: '', schema: s.grid.map(labelled)} : {...s, label: ed.t(s.label || s.name), helper: s.helper ? ed.t(s.helper) : ed.has(`h_${s.label || s.name}`) ? ed.t(`h_${s.label || s.name}`) : undefined});
+        const names = f => f.form(value[f.key]).flatMap(s => s.grid || [s]).map(s => s.name);
+        el.addEventListener('value-changed', ev => {
+          ev.stopPropagation();
+          const now = ev.detail.value; let out = {...value};
+          for (const f of flat(fields)) {
+            if (names(f).every(n => same(now[n], data[n]))) continue;
+            if (f.apply) { out = f.apply(now, out); continue; }
+            const v = f.write(now, value[f.key]), s = f.form(value[f.key])[0];
+            // a switch or choice back at its default needs no line in the configuration
+            if (isMap(v) && 'exact' in v) out[f.key] = v.exact;
+            else if ((blank(v) && !f.keep) || (typeof v !== 'number' && v === s.default)) delete out[f.key]; else out[f.key] = v;
+          }
+          set(out);
+        });
+        return {el, hass: h => { el.hass = h; }, update(part, v, s) {
+          fields = part.fields; value = v; set = s;
+          data = Object.assign({}, ...flat(fields).map(f => f.read(v[f.key], v)));
+          el.schema = fields.flatMap(f => (f.grid ? [{type: 'grid', name: '', schema: f.grid.flatMap(g => g.form(v[g.key])).map(labelled)}] : f.form(v[f.key]).map(labelled)));
+          el.data = data; el.hass = ed.hass;
+        }};
+      },
+      // a panel to unfold; what is in it is made when it opens
+      panel(ed) {
+        const box = node('div', {className: 'in'}), icon = node('ha-icon', {slot: 'leading-icon'}), el = node('ha-expansion-panel', {outlined: true}, icon, box);
+        let inner, args;
+        const fill = () => { inner ||= group(ed, box); inner.update(...args); };
+        el.addEventListener('expanded-will-change', ev => { if (ev.target === el && ev.detail.expanded) fill(); });
+        return {el, icon, hass: h => inner?.hass(h), update(part, value, set) {
+          el.header = part.title ?? ed.t(part.panel); el.secondary = part.secondary || ''; icon.icon = part.icon; icon.hidden = !part.icon;
+          args = [part.parts, value, set];
+          if (part.open && !inner) { el.expanded = true; fill(); } else if (inner) fill();
+        }};
+      },
+      // an option that holds options of its own
+      object(ed) { const el = node('div', {className: 'in'}), inner = group(ed, el);
+        return {el, hass: inner.hass, update(part, value, set) { inner.update(part.parts, isMap(value[part.object]) ? value[part.object] : {}, v => set(blank(v) ? without(value, part.object) : {...value, [part.object]: v})); }}; },
+      // a list of entries, each a panel; also for maps ({id: options}), where `id` names the field with the key.
+      // A new entry that is not complete yet (`need`) stays here and out of the configuration; `found`: incomplete ones that were in it already stay
+      list(ed) {
+        const label = node('div', {className: 'label'}), help = node('div', {className: 'help'}), rows = node('div', {className: 'rows'}), adder = node('div');
+        const sort = node('ha-sortable', {handleSelector: '.handle', draggableSelector: '.row'}, rows), el = node('div', {className: 'list'}, label, help, sort, adder);
+        let part, value, set, items = null, sent, panels = [], open = -1, add, found = new WeakSet();
+        const wide = x => (isMap(x) ? x : {[part.main]: x}), narrow = x => (part.main && !part.id && isMap(x) && Object.keys(x).length === 1 && x[part.main] !== undefined ? x[part.main] : x);
+        const load = v => (v == null ? (part.preset?.() ?? []) : part.id ? Object.entries(v).map(([k, o]) => ({[part.id]: k, ...(part.scalar ? {[part.scalar]: o} : o)})) : [].concat(v)).map(wide);
+        const save = () => { const done = items.filter(x => !part.need || part.need(x) || found.has(x));
+          return !part.id ? done.map(narrow) : Object.fromEntries(done.filter(x => !blank(x[part.id])).map(x => [x[part.id], part.scalar ? x[part.scalar] : without(x, part.id)])); };
+        const commit = () => { const all = save(), old = value[part.list], single = !part.id && all.length === 1 && old != null && !Array.isArray(old), v = blank(all) && !part.keep ? undefined : single ? all[0] : all; sent = JSON.stringify(v); draw();
+          if (!same(v, value[part.list])) set(v === undefined ? without(value, part.list) : {...value, [part.list]: v}); };
+        const insert = x => { items = [...items, x]; open = items.length - 1; panels.forEach(p => { p.el.expanded = false; }); commit(); };
+        sort.addEventListener('item-moved', ev => { ev.stopPropagation(); const {oldIndex, newIndex} = ev.detail, L = [...items]; L.splice(newIndex, 0, ...L.splice(oldIndex, 1)); items = L; reset(); commit(); });
+        const reset = () => { panels = []; rows.replaceChildren(); open = -1; };
+        function draw() {
+          while (panels.length > items.length) panels.pop().row.remove();
+          items.forEach((x, i) => {
+            let p = panels[i];
+            if (!p) {
+              p = VIEWS.panel(ed);
+              const drop = node('ha-icon-button', {slot: 'icons', label: ed.t('remove')}, node('ha-icon', {icon: 'mdi:delete'}));
+              drop.addEventListener('click', ev => { ev.stopPropagation(); items = items.filter((_, k) => k !== i); reset(); commit(); });
+              p.el.prepend(node('ha-icon', {slot: 'leading-icon', className: 'handle', icon: 'mdi:drag', title: ed.t('move')})); p.el.append(drop);
+              p.row = node('div', {className: 'row'}, p.el);
+              panels.push(p); rows.append(p.row);
+            }
+            p.update({title: part.title(x, ed.hass) || ed.t('new_entry'), secondary: part.secondary?.(x, ed.hass), icon: part.icon?.(x, ed.hass), parts: part.parts, open: i === open}, x, v => { if (found.has(x) && !part.need(v)) found.add(v); items = items.map((y, k) => (k === i ? v : y)); commit(); });
+          });
+          sort.disabled = items.length < 2 || !!part.id;
+          rows.classList.toggle('fixed', sort.disabled);
+        }
+        return {el, hass: h => { for (const p of panels) p.hass(h); add?.hass(h); }, update(p, v, s) {
+          part = p; value = v; set = s;
+          label.textContent = ed.t(p.label || p.list); help.textContent = p.help ? ed.t(p.help) : ''; help.hidden = !p.help;
+          const now = JSON.stringify(v[p.list]);
+          if (!items || now !== sent || (now === undefined && p.preset && !items.length)) { const L = load(v[p.list]); if (items?.length !== L.length) reset(); items = L; sent = now; for (const x of L) if (part.need && !part.need(x)) found.add(x); }
+          draw();
+          if (p.types) { add ||= VIEWS.fields(ed); if (!add.el.isConnected) adder.replaceChildren(add.el); const pick = () => add.update({fields: [F.select('add', part.types, {label: part.add || 'add'})]}, {}, x => { if (x.add) { insert(part.make(x.add)); pick(); } }); pick(); }
+          else if (!adder.firstChild) { const b = node('ha-button', {appearance: 'filled', size: 's'}, node('ha-icon', {slot: 'start', icon: 'mdi:plus'}), ed.t(p.add || 'add')); b.addEventListener('click', () => insert(part.make?.() ?? {})); adder.append(b); }
+        }};
+      },
+      // cards in this card: Home Assistant's editor of the vertical stack. `single`: one card, which becomes a row when a second is added
+      cards(ed) {
+        const label = node('div', {className: 'label'}), el = node('div', {className: 'list'}, label);
+        let part, value, set, stack;
+        const cards = () => { const c = value[part.cards]; return part.single ? (c ? [c] : []) : c || []; };
+        const feed = () => { if (!stack) return; stack.hass = ed.hass; stack.lovelace = ed.lovelace; if (!same(cards(), stack._shown)) { stack._shown = cards(); if (stack._selectedCard >= cards().length) stack._selectedCard = 0; stack.setConfig({type: 'vertical-stack', cards: cards()}); } };
+        haEditor('vertical-stack', {cards: []}).then(e => { if (!e) return;
+          stack = e; stack._schema = [];                           // without the stack's own title
+          stack.addEventListener('config-changed', ev => { ev.stopPropagation(); const L = ev.detail.config.cards || [];
+            if (same(L, cards())) return;
+            stack._shown = part.single && L.length > 1 ? null : L;
+            const v = !part.single ? L : L.length > 1 ? {type: 'horizontal-stack', cards: L} : L[0];
+            set(v === undefined ? without(value, part.cards) : {...value, [part.cards]: v}); });
+          el.append(stack); feed(); });
+        return {el, hass: () => feed(), update(p, v, s) { part = p; value = v; set = s; label.textContent = ed.t(p.label || p.cards); feed(); }};
+      },
+      // the badges of Home Assistant's heading card
+      badges(ed) {
+        const label = node('div', {className: 'label'}), list = node('hui-heading-badges-editor'), el = node('div', {className: 'list'}, label, list);
+        let part, value, set;
+        const put = L => set(L.length ? {...value, [part.badges]: L} : without(value, part.badges));
+        list.addEventListener('heading-badges-changed', ev => { ev.stopPropagation(); put(ev.detail.badges); });
+        list.addEventListener('edit-heading-badge', ev => { ev.stopPropagation(); const i = ev.detail.index;
+          el.dispatchEvent(new CustomEvent('edit-sub-element', {bubbles: true, composed: true, detail: {type: 'heading-badge', config: value[part.badges][i], saveConfig: c => put(value[part.badges].map((b, k) => (k === i ? c : b)))}})); });
+        return {el, hass: h => { list.hass = h; }, update(p, v, s) { part = p; value = v; set = s; label.textContent = ed.t(p.label || p.badges); list.hass = ed.hass; if (!same(list.badges, v[p.badges] || [])) list.badges = v[p.badges] || []; }};
+      },
+      // conditions, as on any card
+      visibility(ed) {
+        const v = node('hui-card-visibility-editor'), el = node('div', {}, v);
+        let set;
+        v.addEventListener('value-changed', ev => { ev.stopPropagation(); set(ev.detail.value); });
+        return {el, hass: h => { v.hass = h; }, update(p, x, s) { set = s; v.hass = ed.hass; v.config = x; }};
+      },
+    };
+    const kindOf = p => ['panel', 'object', 'list', 'cards', 'badges', 'visibility'].find(k => p[k] !== undefined) || 'fields';
+    // several parts below each other; fields that follow each other share a form
+    function group(ed, box) {
+      let views = [];
+      return {hass: h => { for (const v of views) v.hass(h); }, update(parts, value, set) {
+        const runs = [];
+        for (const p of (typeof parts === 'function' ? parts(value) : parts).filter(Boolean)) {
+          const kind = kindOf(p), last = runs[runs.length - 1];
+          if (kind !== 'fields') runs.push({kind, id: `${kind}:${p[kind]}`, part: p}); else if (last?.kind === 'fields') last.part.fields.push(p); else runs.push({kind, id: 'fields', part: {fields: [p]}});
+        }
+        views = runs.map((r, i) => (views[i]?.id === r.id ? views[i] : Object.assign(VIEWS[r.kind](ed), {id: r.id})));
+        runs.forEach((r, i) => { if (r.kind !== 'fields' && r.kind !== 'panel') views[i].el.dataset.option = r.kind === 'visibility' ? r.kind : r.part[r.kind]; });
+        views.forEach((v, i) => { if (box.children[i] !== v.el) box.insertBefore(v.el, box.children[i] || null); });
+        while (box.children.length > views.length) box.lastElementChild.remove();
+        views.forEach((v, i) => v.update(runs[i].part, value, set));
+      }};
+    }
+
+    // Home Assistant loads its editors when they are needed: ask a card of its own for its editor
+    async function haEditor(type, config) {
+      try { const h = await window.loadCardHelpers(); h.createCardElement({type, ...config}); await customElements.whenDefined(`hui-${type}-card`);
+        return await customElements.get(`hui-${type}-card`).getConfigElement(); } catch (e) { return null; }
+    }
+    let ready, loaded = false;
+    const load = () => (ready ||= haEditor('heading', {heading: ''}).then(() => { loaded = true; }));
+
+    const TEXT = {
+      en: {add: 'Add', remove: 'Remove', move: 'Move', new_entry: 'New entry', name: 'Name', title: 'Title', icon: 'Icon', color: 'Colour', entity: 'Entity', entities: 'Entities', tap_action: 'Tap action', confirm: 'Ask first', h_confirm: 'The question shown before the action runs.', show_title: 'Show title', header: 'Header',
+        h_patterns: '* stands for any text, /…/ is a regular expression.', h_wildcards: '* stands for any text.'},
+      de: {add: 'Hinzufügen', remove: 'Entfernen', move: 'Verschieben', new_entry: 'Neuer Eintrag', name: 'Name', title: 'Titel', icon: 'Symbol', color: 'Farbe', entity: 'Entität', entities: 'Entitäten', tap_action: 'Aktion beim Tippen', confirm: 'Nachfrage', h_confirm: 'Diese Frage erscheint, bevor die Aktion ausgeführt wird.', show_title: 'Titel anzeigen', header: 'Kopf',
+        h_patterns: '* steht für beliebigen Text, /…/ ist ein regulärer Ausdruck.', h_wildcards: '* steht für beliebigen Text.'},
+    };
+    const CSS = `:host, .in, .list { display:flex; flex-direction:column; } :host, .in { gap:24px; } .in { padding:12px 0; } .list { gap:8px; }
+.label { font-size:14px; font-weight:500; color:var(--primary-text-color); } .help { font-size:12px; color:var(--secondary-text-color); } [hidden] { display:none !important; }
+.rows { display:flex; flex-direction:column; gap:8px; } .handle { cursor:grab; color:var(--secondary-text-color); } .fixed .handle { display:none; } ha-icon[slot=leading-icon] { margin-inline-end:8px; color:var(--secondary-text-color); }
+ha-expansion-panel { --expansion-panel-summary-padding:0 8px; --expansion-panel-content-padding:0 12px; } ha-icon-button { color:var(--secondary-text-color); } ha-icon-button ha-icon { display:flex; }`;
+
+    // defines the editor element of a card. parts(config, t, hass) lists what it shows; texts: {en: {…}, de: {…}}
+    function define(tag, parts, texts) {
+      class CardEditor extends HTMLElement {
+        static texts = {en: {...TEXT.en, ...texts.en}, de: {...TEXT.de, ...texts.de}};
+        constructor() { super(); this.attachShadow({mode: 'open'}).append(node('style', {textContent: CSS})); this._box = this.shadowRoot; }
+        has(k) { return k in texts.en || k in TEXT.en; }
+        t(k) { const l = String(this._hass?.locale?.language || this._hass?.language || 'en').toLowerCase().split(/[-_]/)[0]; return texts[l]?.[k] ?? TEXT[l]?.[k] ?? texts.en[k] ?? TEXT.en[k] ?? k; }
+        setConfig(c) { this._config = c; this._draw(); }
+        set hass(h) { const first = !this._hass; this._hass = h; if (first) this._draw(); else this._group?.hass(h); }
+        get hass() { return this._hass; }
+        set lovelace(l) { this._lovelace = l; this._group?.hass(this._hass); }
+        get lovelace() { return this._lovelace; }
+        _draw() {
+          if (!loaded) { load().then(() => this._draw()); return; }
+          if (!this._config || !this._hass) return;
+          if (!this._group) { const box = node('div', {className: 'in'}); box.style.padding = 0; this._box.append(box); this._group = group(this, box); }
+          this._group.update(parts(this._config, k => this.t(k), this._hass), this._config, c => {
+            this._config = c;
+            this.dispatchEvent(new CustomEvent('config-changed', {bubbles: true, composed: true, detail: {config: c}}));
+            this._draw();
+          });
+        }
+      }
+      if (!customElements.get(tag)) customElements.define(tag, CardEditor);
+      return () => document.createElement(tag);
+    }
+    // a colour as Home Assistant's colour picker writes it ("deep-purple") or any CSS colour
+    const NAMED = /^(primary|accent|red|pink|(deep-)?purple|indigo|(light-)?blue|cyan|teal|(light-)?green|lime|yellow|amber|(deep-)?orange|brown|(light-|dark-|blue-)?grey|black|white)$/;
+    const color = c => (NAMED.test(c) ? `var(--${c}-color, ${c})` : c);
+    return {F, define, color};
+  })();
+  const editor = (() => {
+    const {F, define} = EditorKit;
+    const ICON = {entity: 'mdi:eye', group: 'mdi:group', weather: 'mdi:weather-partly-cloudy', person: 'mdi:account', lock: 'mdi:lock', job: 'mdi:washing-machine', charging: 'mdi:cellphone-charging', vacuum: 'mdi:robot-vacuum', unread: 'mdi:email', waste: 'mdi:trash-can-outline',
+      openings: 'mdi:window-open-variant', batteries: 'mdi:battery-alert-variant-outline', problems: 'mdi:alert', media: 'mdi:play-circle-outline', nina: 'mdi:bullhorn-outline', ups: 'mdi:power-plug-battery', updates: 'mdi:package-up', repairs: 'mdi:hammer-wrench', integrations: 'mdi:puzzle',
+      notifications: 'mdi:bell-outline', backup: 'mdi:backup-restore', cloud: 'mdi:cloud-outline'};
+    const D = (...domain) => domain.map(d => ({domain: d})), blank = v => v == null || v === '' || (Array.isArray(v) && !v.length);
+    const kind = x => x.type || 'entity', isCustom = x => /^custom:/.test(x.type || '');
+    const COMMON = ['type', 'section', 'icon', 'color', 'tap_action', 'summary_tap_action', 'visibility'];
+    const parts = (c, t, h) => {
+      const names = (x, h) => x.name || h.states[x.entity || x.level]?.attributes?.friendly_name || x.entity || x.level;
+      const colors = () => F.select('color', ['error', 'warning', 'info', 'success'].map(value => ({value, label: t(`c_${value}`)})));
+      const seen = () => ({panel: 'visibility', icon: 'mdi:eye-check-outline', parts: [{visibility: true}]});
+      // when a chip shows. In a group there is no single entity to offer states of
+      const when = (own, help) => ({panel: 'when', icon: 'mdi:filter-outline', secondary: t(help), parts: [...(own ? [F.states('state'), F.states('state_not')] : [F.texts('state'), F.texts('state_not')]), F.either('above'), F.either('below'),
+        own ? F.field('attribute', {attribute: {}}, {context: {filter_entity: 'entity'}}) : F.text('attribute')]});
+      const words = (...keys) => ({panel: 'words', icon: 'mdi:format-text', parts: keys.map(k => F.text(k, {helper: k === 'text' ? 'h_text' : undefined}))});
+      const list = (own, add) => ({list: 'entities', add, main: 'entity', need: x => x.entity, title: names, icon: () => 'mdi:eye', parts: x => [F.entity('entity'), F.text('name'), ...(own ? [colors(), when(true, 'h_when_own'), seen()] : [])]});
+      const exclude = filter => F.patterns('exclude', filter);
+      const custom = x => { const def = CUSTOM.get(x.type.slice(7)), l = baseLang(langOf(h)), say = v => (typeof v === 'object' && v ? v[l] ?? v.en : v);
+        return def?.schema ? def.schema.map(s => F.field(s.name, s.selector, {label: say(s.label) || s.name, default: s.default, helper: say(s.helper)})) : [F.rest('yaml', ...COMMON)]; };
+      const OPTIONS = {
+        entity: () => [F.entity('entity'), F.text('name'), when(true, 'h_when_entity'), words('text', 'detail'), F.entity('progress', {domain: 'sensor'})],
+        group: () => [list(true, 'add_entity'), when(false, 'h_when_group'), words('text', 'text_one', 'detail', 'detail_one', 'separator'), F.bool('show_missing')],
+        job: () => [F.entity('entity'), F.text('name'), F.entity('progress', {domain: 'sensor'}), F.entity('end', {domain: 'sensor'}), F.entity('remaining', {domain: 'sensor'}), when(true, 'h_when_job'), words('text', 'detail')],
+        person: () => [F.entity('entity', D('person', 'device_tracker')), F.text('name')],
+        lock: () => [F.entity('entity', D('lock')), F.entity('door', D('binary_sensor')), F.text('name'), F.flag('show_locked')],
+        unread: () => [F.entity('entity', D('sensor')), F.entity('total', D('sensor')), F.text('name')],
+        waste: () => [list(false, 'add_bin')],
+        weather: () => [F.entity('entity', D('weather'), {helper: 'h_weather_entity'}), F.only('days', 1, 'today_only'), F.off(F.entities('warnings', D('sensor'), {helper: 'h_warnings'}), 'show_warnings')],
+        charging: () => [F.entity('level', {domain: 'sensor', device_class: 'battery'}), F.entity('state', D('sensor', 'binary_sensor'), {label: 'charge_state'}), F.entity('charger', D('sensor', 'binary_sensor')), F.text('name'), {grid: [F.number('below', 0, 100, {unit: '%', default: 20, label: 'low'}), F.number('critical', 0, 100, {unit: '%', default: 10})]}],
+        vacuum: () => [F.entity('entity', D('vacuum')), F.text('name'), F.entity('progress', D('sensor')), F.entity('room', D('sensor', 'select')), F.entity('status', D('sensor')),
+          {list: 'status_text', id: 'from', scalar: 'to', help: 'h_status_text', need: x => x.from && x.to, title: x => x.from, secondary: x => x.to, parts: [{grid: [F.text('from', {label: 'state'}), F.text('to', {label: 'word'})]}]}],
+        openings: () => [F.patterns('include', D('binary_sensor', 'cover')), exclude(D('binary_sensor', 'cover'))],
+        batteries: () => [{grid: [F.number('below', 0, 100, {unit: '%', default: 20, label: 'low'}), F.number('critical', 0, 100, {unit: '%', default: 10})]}, F.flag('offline'), exclude([{device_class: 'battery'}]), F.texts('mains_powered_models'), F.texts('exclude_platforms')],
+        problems: () => [exclude(D('binary_sensor'))], media: () => [exclude(D('media_player'))], updates: () => [exclude(D('update'))], integrations: () => [F.texts('exclude', {helper: 'h_domains'})],
+        nina: () => [F.entities('entities', D('binary_sensor'), {helper: 'h_found'})],
+        ups: () => [F.entity('entity', D('sensor'), {helper: 'h_found'}), F.entity('charge', D('sensor')), F.entity('runtime', D('sensor'))],
+        backup: () => [F.number('overdue_after', 1, 10000, {unit: 'h', default: 192}), F.entity('entity', D('sensor'), {helper: 'h_found'}), F.entity('last_successful', D('sensor')), F.entity('last_attempted', D('sensor'))],
+        cloud: () => [F.entity('entity', D('binary_sensor'), {helper: 'h_found'})],
+      };
+      const SUMS = ['group', 'openings', 'batteries', 'updates', 'media', 'repairs', 'integrations', 'notifications', 'nina'];
+      const chip = x => [...(isCustom(x) ? custom(x) : OPTIONS[kind(x)]?.() || []),
+        {panel: 'look', icon: 'mdi:palette', parts: [F.select('section', SECTIONS.map(value => ({value, label: t(`row_${value}`)})), {helper: 'h_section'}), {grid: [F.icon(), colors()]}, F.action(), F.confirm(), ...(SUMS.includes(x.type) ? [F.action('summary_tap_action')] : [])]}, seen()];
+      const types = [...Object.keys(ICON).map(value => ({value, label: t(`t_${value}`)})), ...[...CUSTOM].map(([k, d]) => ({value: `custom:${k}`, label: d.name || k}))];
+      return [{grid: [F.bool('clock'), F.only('rows', 1, 'one_row')]}, ...(c.clock ? [F.off(F.text('greeting'), 'show_greeting')] : []), F.entity('weather', {domain: 'weather'}),
+        ...(c.weather ? [{panel: 'weather_panel', icon: 'mdi:weather-partly-cloudy', parts: [F.flag('current_weather'), ...(c.current_weather === false ? [] : [F.off(F.entity('sun', {domain: 'sun'}), 'show_sun'), F.entity('moon', {domain: 'sensor', integration: 'moon'}), F.action('weather_tap_action')])]}] : []),
+        {list: 'chips', add: 'add_chip', main: 'type', preset: () => [...(c.weather ? ['weather'] : []), ...AUTO], types, make: type => ({type}), need: x => isCustom(x) || (TYPES[kind(x)]?.needs || []).every(k => !blank(x[k]) || (kind(x) === 'weather' && c.weather)),
+          title: x => (isCustom(x) ? CUSTOM.get(x.type.slice(7))?.name || x.type.slice(7) : (['entity', 'group'].includes(kind(x)) && names(x, h)) || t(`t_${kind(x)}`)),
+          secondary: x => (['entity', 'group'].includes(kind(x)) ? t(`t_${kind(x)}`) : names(x, h)), icon: x => x.icon || ICON[kind(x)] || 'mdi:shape', parts: chip},
+        F.off(F.text('quiet_text'), 'show_quiet'),
+        {panel: 'names_panel', icon: 'mdi:form-textbox', parts: [{list: 'names', id: 'from', scalar: 'to', help: 'h_names', add: 'add_name', need: x => x.from && x.to, title: x => x.from, secondary: x => x.to, parts: [F.text('from', {helper: 'h_from'}), F.text('to')]}]}];
+    };
+    return define('status-chips-card-editor', parts, {
+      en: {clock: 'Time and date', one_row: 'All chips in one row', show_greeting: 'Show a greeting', greeting: 'Name in the greeting', h_greeting: 'Empty: your first name.', weather: 'Weather', weather_panel: 'Current weather', current_weather: 'Show beside the chips', show_sun: 'Show sunrise and sunset', sun: 'Sun', moon: 'Moon phase',
+        weather_tap_action: 'Tap on the weather', chips: 'Chips', add_chip: 'Add chip', show_quiet: 'Show a text when nothing needs attention', quiet_text: 'Text', h_quiet_text: 'Empty: "All quiet".', names_panel: 'Shorter names', names: 'Names', h_names: 'For chips that take their names from Home Assistant.', add_name: 'Add name',
+        from: 'Entity ID or name', h_from: '* stands for any text, /…/ is a regular expression.', to: 'Shorter name',
+        t_entity: 'An entity', t_group: 'Several entities', t_weather: 'Weather today and tomorrow', t_person: 'Person', t_lock: 'Lock', t_job: 'Running appliance', t_charging: 'Phone or watch', t_vacuum: 'Robot vacuum', t_unread: 'Unread mail', t_waste: 'Waste collection', t_openings: 'Windows and doors', t_batteries: 'Batteries', t_problems: 'Leaks, smoke and problems',
+        t_media: 'Media playing', t_nina: 'NINA warnings', t_ups: 'Uninterruptible power supply', t_updates: 'Updates', t_repairs: 'Repairs', t_integrations: 'Failed integrations', t_notifications: 'Notifications', t_backup: 'Backup', t_cloud: 'Home Assistant Cloud',
+        look: 'Look and tap', section: 'Row', h_section: 'Empty: the row that fits.', row_status: 'Status', row_today: 'Today', row_attention: 'Needs attention', c_error: 'Red', c_warning: 'Orange', c_info: 'Information', c_success: 'Green', summary_tap_action: 'Tap when it sums up several', visibility: 'Visibility',
+        when: 'When it shows', h_when_entity: 'Without one: while the entity is available', h_when_job: 'Without one: while it runs', h_when_group: 'For at least one of the entities', h_when_own: 'Instead of the condition of the group', state: 'State is', state_not: 'State is not', above: 'Above', above_entity: 'or above the value of', below: 'Below', below_entity: 'or below the value of', attribute: 'Attribute instead of the state',
+        words: 'Texts', text: 'Text', h_text: 'Placeholders: {name}, {state}, {sensor.x}; in a group {n}, {names}, {more}.', text_one: 'Text for a single one', detail: 'Small text', detail_one: 'Small text for a single one', separator: 'Between the names', progress: 'Progress', show_missing: 'Also entities that do not exist', add_entity: 'Add entity',
+        end: 'End (time)', remaining: 'or time left', door: 'Door contact', show_locked: 'Also show when locked', total: 'All mails', add_bin: 'Add bin', h_weather_entity: 'Empty: the weather of the card.', today_only: 'Today only', show_warnings: 'Show official warnings', warnings: 'Warning sensors', h_warnings: 'Empty: found by themselves.',
+        level: 'Battery level', charge_state: 'Charging state', charger: 'Charger', low: 'Low below', critical: 'Red below', room: 'Current room', status: 'Status', status_text: 'Words for the status', h_status_text: 'What the chip says for a state of the status sensor.', word: 'Word', include: 'Only', include_patterns: 'Only by name', exclude: 'Leave out', exclude_patterns: 'Leave out by name',
+        offline: 'Also battery devices that are offline', mains_powered_models: 'Models on mains power', h_mains_powered_models: 'Their low battery flag is ignored.', exclude_platforms: 'Leave out integrations', h_exclude_platforms: 'Default: mobile_app.', h_domains: 'Domains, for example hue.', h_found: 'Empty: found by itself.', charge: 'Charge', runtime: 'Time left',
+        overdue_after: 'Overdue after', last_successful: 'Last successful backup', last_attempted: 'Last attempted backup', yaml: 'Options'},
+      de: {clock: 'Uhrzeit und Datum', one_row: 'Alle Chips in einer Zeile', show_greeting: 'Begrüßung anzeigen', greeting: 'Name in der Begrüßung', h_greeting: 'Leer: dein Vorname.', weather: 'Wetter', weather_panel: 'Aktuelles Wetter', current_weather: 'Neben den Chips anzeigen', show_sun: 'Auf- und Untergang der Sonne anzeigen', sun: 'Sonne', moon: 'Mondphase',
+        weather_tap_action: 'Tippen auf das Wetter', chips: 'Chips', add_chip: 'Chip hinzufügen', show_quiet: 'Text anzeigen, wenn nichts zu tun ist', quiet_text: 'Text', h_quiet_text: 'Leer: „Alles ruhig“.', names_panel: 'Kürzere Namen', names: 'Namen', h_names: 'Für Chips, die ihre Namen aus Home Assistant nehmen.', add_name: 'Namen hinzufügen',
+        from: 'Entitäts-ID oder Name', h_from: '* steht für beliebigen Text, /…/ ist ein regulärer Ausdruck.', to: 'Kürzerer Name',
+        t_entity: 'Eine Entität', t_group: 'Mehrere Entitäten', t_weather: 'Wetter heute und morgen', t_person: 'Person', t_lock: 'Schloss', t_job: 'Laufendes Gerät', t_charging: 'Handy oder Uhr', t_vacuum: 'Saugroboter', t_unread: 'Ungelesene Mails', t_waste: 'Müllabfuhr', t_openings: 'Fenster und Türen', t_batteries: 'Batterien', t_problems: 'Wasser, Rauch und Störungen',
+        t_media: 'Laufende Medien', t_nina: 'NINA-Warnungen', t_ups: 'Unterbrechungsfreie Stromversorgung', t_updates: 'Updates', t_repairs: 'Reparaturen', t_integrations: 'Gestörte Integrationen', t_notifications: 'Benachrichtigungen', t_backup: 'Backup', t_cloud: 'Home Assistant Cloud',
+        look: 'Aussehen und Tippen', section: 'Zeile', h_section: 'Leer: die passende Zeile.', row_status: 'Allgemein', row_today: 'Heute', row_attention: 'Handlungsbedarf', c_error: 'Rot', c_warning: 'Orange', c_info: 'Information', c_success: 'Grün', summary_tap_action: 'Tippen, wenn er mehreres zusammenfasst', visibility: 'Sichtbarkeit',
+        when: 'Wann er erscheint', h_when_entity: 'Ohne Angabe: solange die Entität verfügbar ist', h_when_job: 'Ohne Angabe: solange es läuft', h_when_group: 'Für mindestens eine der Entitäten', h_when_own: 'Statt der Bedingung der Gruppe', state: 'Zustand ist', state_not: 'Zustand ist nicht', above: 'Über', above_entity: 'oder über dem Wert von', below: 'Unter', below_entity: 'oder unter dem Wert von', attribute: 'Attribut statt Zustand',
+        words: 'Texte', text: 'Text', h_text: 'Platzhalter: {name}, {state}, {sensor.x}; in einer Gruppe {n}, {names}, {more}.', text_one: 'Text bei nur einer', detail: 'Kleiner Text', detail_one: 'Kleiner Text bei nur einer', separator: 'Zwischen den Namen', progress: 'Fortschritt', show_missing: 'Auch Entitäten, die es nicht gibt', add_entity: 'Entität hinzufügen',
+        end: 'Ende (Uhrzeit)', remaining: 'oder Restzeit', door: 'Türkontakt', show_locked: 'Auch anzeigen, wenn abgeschlossen', total: 'Alle Mails', add_bin: 'Tonne hinzufügen', h_weather_entity: 'Leer: das Wetter der Karte.', today_only: 'Nur heute', show_warnings: 'Amtliche Warnungen anzeigen', warnings: 'Warnsensoren', h_warnings: 'Leer: finden sich selbst.',
+        level: 'Akkustand', charge_state: 'Ladezustand', charger: 'Ladegerät', low: 'Niedrig unter', critical: 'Rot unter', room: 'Aktueller Raum', status: 'Status', status_text: 'Wörter für den Status', h_status_text: 'Was der Chip bei einem Zustand des Statussensors sagt.', word: 'Wort', include: 'Nur', include_patterns: 'Nur nach Namen', exclude: 'Weglassen', exclude_patterns: 'Weglassen nach Namen',
+        offline: 'Auch Batteriegeräte, die offline sind', mains_powered_models: 'Modelle mit Netzteil', h_mains_powered_models: 'Ihre Meldung „Batterie schwach“ wird ignoriert.', exclude_platforms: 'Integrationen weglassen', h_exclude_platforms: 'Standard: mobile_app.', h_domains: 'Domains, zum Beispiel hue.', h_found: 'Leer: findet sich selbst.', charge: 'Ladung', runtime: 'Restzeit',
+        overdue_after: 'Überfällig nach', last_successful: 'Letztes erfolgreiches Backup', last_attempted: 'Letzter Backup-Versuch', yaml: 'Optionen'},
+    });
+  })();
+
   const percent = v => (Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : null);
 
   class StatusChipsCard extends HTMLElement {
+    static getConfigElement() { return editor(); }
     constructor() {
       super();
       this.attachShadow({mode: 'open'});
       this._timer = null; this._seen = new Map(); this._actions = []; this._live = [];
+      this._asked = new Map(); this._out = Object.assign(document.createElement('div'), {hidden: true});
       const act = ev => { const t = ev.target.closest?.('[data-a]'); if (!t) return;
         if (ev.type === 'keydown') { if (ev.key !== 'Enter' && ev.key !== ' ') return; ev.preventDefault(); }
         ev.stopPropagation(); this._run(this._actions[+t.dataset.a]); };
@@ -608,7 +938,7 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
     getGridOptions() { return {columns: 'full', min_columns: 6}; }
 
     // HA hands over a new hass with every state change of the house: draw only when something this card has read is new
-    set hass(h) { const o = this._hass; this._hass = h;
+    set hass(h) { const o = this._hass; this._hass = h; for (const a of this._asked.values()) if (a.el) a.el.hass = h;
       if (!o || !this._drawn || ['entities', 'devices', 'areas', 'locale', 'language', 'user', 'connection'].some(k => o[k] !== h[k])) { this._render(); return; }
       for (const [id, s] of this._seen) if (h.states[id] !== s) { this._render(); return; } }
     get hass() { return this._hass; }
@@ -631,6 +961,20 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
       if (tap.action === 'more-info') { this.dispatchEvent(new CustomEvent('hass-more-info', {bubbles: true, composed: true, detail: {entityId: tap.entity}})); return; }
       this.dispatchEvent(new CustomEvent('hass-action', {bubbles: true, composed: true, detail: {action: 'tap', config: {tap_action: tap}}}));      // Home Assistant's own actions
     }
+    // a condition judged by Home Assistant: a conditional card out of sight, whose content is there or not
+    _ask(c) {
+      const key = JSON.stringify(c);
+      let a = this._asked.get(key);
+      if (!a) {
+        this._asked.set(key, a = {});
+        Promise.resolve(window.loadCardHelpers?.()).then(h => { const el = h?.createCardElement({type: 'conditional', conditions: [c], card: {type: 'markdown', content: ''}});
+          if (el?.localName !== 'hui-conditional-card') return;
+          el.hidden = true; el.hass = this._hass; el.addEventListener('card-visibility-changed', ev => { ev.stopPropagation(); this.update(); });
+          a.el = el; this._out.append(el); }).catch(() => {});
+      }
+      a.used = true;
+      return !!a.el && !a.el.hidden;
+    }
     _ctx(config) {
       const card = this, hass = this._hass;
       return {hass, config, card, lang: langOf(hass), now: new Date(), names: this._cfg.names,
@@ -638,7 +982,7 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
         state(id) { const s = hass.states[id]; if (id) card._seen.set(id, s); return s; },          // redraw when it changes
         peek: id => hass.states[id],                                                                 // for values that change all the time: read at most once a minute
         format(id) { const s = this.state(id); return !s || GONE.includes(s.state) ? '–' : hass.formatEntityState ? hass.formatEntityState(s) : s.state; },
-        time: t => fmtTime(hass, t), number: (v, dec) => fmtNum(hass, v, dec), callWS: msg => callWS(hass, msg), update: () => card.update()};
+        time: t => fmtTime(hass, t), number: (v, dec) => fmtNum(hass, v, dec), callWS: msg => callWS(hass, msg), update: () => card.update(), ask: c => card._ask(c)};
     }
     // the chips of one entry; an error in one of them must not take the others along
     _chipsOf(c) {
@@ -675,7 +1019,8 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
       if (!this._cfg || !this._hass || !this.isConnected) return;
       const c = this._cfg, root = this.shadowRoot, x = this._ctx({});
       this._seen = new Map(); this._actions = []; this._live = []; this._drawn = true;
-      if (!root.firstChild) root.innerHTML = `<style>${CSS}</style><ha-card></ha-card>`;
+      if (!root.firstChild) { root.innerHTML = `<style>${CSS}</style><ha-card></ha-card>`; root.append(this._out); }
+      for (const a of this._asked.values()) a.used = false;
       const rows = {status: [], today: [], attention: []};
       for (const e of c.chips) for (const o of this._chipsOf(e)) (rows[o.section] || rows.attention).push(o);
       const left = (c.clock ? this._clock(x) : '') + (c.weather && c.current_weather !== false ? this._weather(x) : '');
@@ -685,17 +1030,11 @@ ha-card { display:block; container-type:inline-size; line-height:normal; box-siz
       t.innerHTML = `<div class="sb">${left}<div class="ch">${c.rows === 1 ? row('all', [...rows.attention, ...rows.today, ...rows.status]) || calm
         : row('status', rows.status) + row('today', rows.today) + (row('attention', rows.attention) || calm)}</div></div>`;
       morph(root.querySelector('ha-card'), t.content);
+      for (const [k, a] of this._asked) if (!a.used) { a.el?.remove(); if (a.el) this._asked.delete(k); }
       this._move();
     }
 
     static getStubConfig(h) { const w = Object.keys(h?.states || {}).find(id => id.startsWith('weather.')); return {clock: true, ...(w ? {weather: w} : {})}; }
-    static getConfigForm() {
-      const b = name => ({name, selector: {boolean: {}}});
-      const L = {en: {clock: 'Time and date', weather: 'Weather', sun: 'Sun', moon: 'Moon phase', quiet_text: 'Text when nothing needs attention', chips: 'Chips (empty: found by themselves)'},
-        de: {clock: 'Uhrzeit und Datum', weather: 'Wetter', sun: 'Sonne', moon: 'Mondphase', quiet_text: 'Text, wenn nichts zu tun ist', chips: 'Chips (leer: finden sich selbst)'}};
-      return {schema: [b('clock'), {name: 'weather', selector: {entity: {domain: 'weather'}}}, {name: 'moon', selector: {entity: {domain: 'sensor'}}}, {name: 'quiet_text', selector: {text: {}}}, {name: 'chips', selector: {object: {}}}],
-        computeLabel: s => (L[baseLang(uiLang())] || L.en)[s.name] || s.name};
-    }
   }
   if (!customElements.get(TAG)) customElements.define(TAG, StatusChipsCard);
   window.customCards = window.customCards || [];

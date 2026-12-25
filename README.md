@@ -22,6 +22,7 @@ waiting update, rain this afternoon. When nothing needs you, it says "All quiet"
   integrations can add chip types.
 - Every chip opens what is behind it. Follows your theme, number and time format. English and German texts built in, other
   languages use English.
+- Visual editor for every option, in English and German.
 - One JavaScript file, no build step, no dependencies.
 
 <!-- ha-marketplace:exclude-start -->
@@ -103,7 +104,7 @@ chips:
 | `icon`, `color` | `color` is `error`, `warning`, `info` or `success`. |
 | `tap_action` | Any [Home Assistant action](https://www.home-assistant.io/dashboards/actions/). `confirmation.text` may contain placeholders. |
 | `summary_tap_action` | For chips that sum up several things ("3 windows open"): the action then. |
-| `visibility` | Conditions as on any card: `state`, `numeric_state`, `user`, `screen`, `and`, `or`, `not`. |
+| `visibility` | Conditions as on any card, all that Home Assistant offers. |
 
 ## Chips that find themselves
 
@@ -237,6 +238,14 @@ window.statusChips.push({
 
 A published example is the reminder chip of [CalDAV Reminders](https://github.com/Cataclysm/ha-caldav-reminders)
 (`custom:caldav-reminders`).
+
+Give the type a `name` and a `schema`, and the visual editor offers it with fields of its own. The schema is a list of fields
+as in Home Assistant's forms; `label` and `helper` are a text or one per language:
+
+```js
+  name: 'Tides',
+  schema: [{name: 'entity', label: {en: 'Next high tide', de: 'Nächstes Hochwasser'}, selector: {entity: {domain: 'sensor'}}}],
+```
 
 `chips(ctx)` runs at every redraw and returns one chip, a list of chips or an empty list. A chip is plain data: `text`,
 `detail`, `icon`, `color`, `section`, `progress` (0 to 100, or a function that returns it if it runs on by itself) and `tap_action`. The card escapes the texts.
